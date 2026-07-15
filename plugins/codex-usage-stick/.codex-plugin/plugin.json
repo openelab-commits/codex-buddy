@@ -16,7 +16,6 @@
     "usage"
   ],
   "skills": "./skills/",
-  "hooks": "./hooks.json",
   "interface": {
     "displayName": "Codex Usage Stick",
     "shortDescription": "Start the StickS3 Codex usage BLE bridge",

@@ -8,7 +8,7 @@ The plugin is local-first:
 - It reads local Codex usage files.
 - It starts one background bridge process.
 - It sends compact usage packets over BLE.
-- It writes diagnostics under `~/.codex/codex-usage-bridge/`.
+- It writes diagnostics under `${CODEX_HOME:-$HOME/.codex}/codex-usage-bridge/`.
 - It does not send data to an external server.
 
 ## Hooks
@@ -91,10 +91,12 @@ python3 -m pip install bleak
 ## Runtime Files
 
 ```text
-~/.codex/codex-usage-bridge/config.json
-~/.codex/codex-usage-bridge/hook.log
-~/.codex/codex-usage-bridge/bridge.log
-~/.codex/codex-usage-bridge/bridge.pid
+${CODEX_HOME:-$HOME/.codex}/codex-usage-bridge/config.json
+${CODEX_HOME:-$HOME/.codex}/codex-usage-bridge/hook.log
+${CODEX_HOME:-$HOME/.codex}/codex-usage-bridge/bridge.log
+${CODEX_HOME:-$HOME/.codex}/codex-usage-bridge/bridge.pid
+${CODEX_HOME:-$HOME/.codex}/codex-usage-bridge/bridge.child.pid
+${CODEX_HOME:-$HOME/.codex}/codex-usage-bridge/bridge.heartbeat
 ```
 
 ## Config
@@ -108,12 +110,18 @@ Default `config.json`:
   "interval": 5.0,
   "scan_timeout": 8.0,
   "restart_delay": 5.0,
+  "heartbeat_timeout": 90.0,
+  "ble_write_timeout": 8.0,
+  "update_timeout": 20.0,
   "verbose": true,
   "no_approval_proxy": true
 }
 ```
 
 Use `address` if macOS BLE name caching makes name scanning unreliable.
+`heartbeat_timeout` lets the supervisor restart a bridge process that is alive
+but no longer sending usage updates. The effective timeout is never shorter
+than `interval + update_timeout + 5`; set it to `0` to disable the watchdog.
 `no_approval_proxy` only disables the older app-server proxy experiment.
 StickS3 approve/deny uses the `PermissionRequest` hook plus the local
 `approval.sock` bridge and works with this value set to `true`.
@@ -168,7 +176,7 @@ stop the foreground test with `Command-C` / `Ctrl-C`.
 Then submit a Codex prompt in a project where the plugin hook is trusted:
 
 ```bash
-tail -n 20 ~/.codex/codex-usage-bridge/hook.log
+tail -n 20 "${CODEX_HOME:-$HOME/.codex}/codex-usage-bridge/hook.log"
 ```
 
 Expected:
@@ -180,7 +188,7 @@ Expected:
 Then check BLE packets:
 
 ```bash
-tail -n 40 ~/.codex/codex-usage-bridge/bridge.log
+tail -n 40 "${CODEX_HOME:-$HOME/.codex}/codex-usage-bridge/bridge.log"
 ```
 
 Expected:
