@@ -176,6 +176,15 @@ inline uint8_t statsFedProgress() {
 
 // --- Settings --------------------------------------------------------------
 
+struct ScreenTimeout {
+  uint32_t ms;
+  const char* label;
+};
+static constexpr ScreenTimeout screenTimeouts[] = {
+  {0, "never"}, {30000, "30s"}, {60000, "1m"}, {300000, "5m"}
+};
+static constexpr uint8_t TIMEOUT_COUNT = sizeof(screenTimeouts) / sizeof(screenTimeouts[0]);
+
 struct Settings {
   bool sound;
   bool bt;
@@ -184,9 +193,11 @@ struct Settings {
   bool hud;
   uint8_t clockRot;  // 0=auto 1=portrait 2=landscape
   uint8_t brightness;  // 0..4
+  uint8_t timeoutIndex;
+  bool showRemaining;
 };
 
-static Settings _settings = { true, true, false, true, true, 0, 4 };
+static Settings _settings = { true, true, false, true, true, 0, 4, 0, true };
 
 inline void settingsLoad() {
   _prefs.begin("buddy", true);
@@ -197,6 +208,9 @@ inline void settingsLoad() {
   _settings.hud      = _prefs.getBool("s_hud", true);
   _settings.clockRot = _prefs.getUChar("s_crot", 0);
   _settings.brightness = _prefs.getUChar("s_brt", 4);
+  _settings.timeoutIndex = _prefs.getUChar("s_timeout", 0);
+  _settings.showRemaining = _prefs.getBool("s_left", true);
+  if (_settings.timeoutIndex >= TIMEOUT_COUNT) _settings.timeoutIndex = 0;
   if (_settings.clockRot > 2) _settings.clockRot = 0;
   if (_settings.brightness > 4) _settings.brightness = 4;
   _prefs.end();
@@ -211,6 +225,8 @@ inline void settingsSave() {
   _prefs.putBool("s_hud", _settings.hud);
   _prefs.putUChar("s_crot", _settings.clockRot);
   _prefs.putUChar("s_brt", _settings.brightness);
+  _prefs.putUChar("s_timeout", _settings.timeoutIndex);
+  _prefs.putBool("s_left", _settings.showRemaining);
   _prefs.end();
 }
 
