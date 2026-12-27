@@ -100,7 +100,11 @@ static void nextPet() {
   if (buddyMode) buddyInvalidate();
 }
 uint32_t wakeTransitionUntil = 0;
-const uint32_t SCREEN_OFF_MS = 30000;
+
+static bool shouldAutoSleep(uint32_t idleMs, bool usb, bool inPrompt) {
+  const uint32_t timeout = screenTimeouts[settings().timeoutIndex].ms;
+  return !usb && !inPrompt && timeout != 0 && idleMs >= timeout;
+}
 
 bool     napping = false;
 uint32_t napStartMs = 0;
@@ -164,8 +168,11 @@ const uint8_t MENU_N = 6;
 
 bool    settingsOpen = false;
 uint8_t settingsSel  = 0;
-const char* settingsItems[] = { "brightness", "sound", "bluetooth", "wifi", "led", "transcript", "clock rot", "ascii pet", "reset", "back" };
-const uint8_t SETTINGS_N = 10;
+const char* const settingsItems[] = {
+  "brightness", "timeout", "quota", "sound", "bluetooth", "wifi",
+  "led", "transcript", "clock rot", "ascii pet", "reset", "back"
+};
+const uint8_t SETTINGS_N = sizeof(settingsItems) / sizeof(settingsItems[0]);
 
 bool    resetOpen = false;
 uint8_t resetSel  = 0;
@@ -183,21 +190,26 @@ static void applySetting(uint8_t idx) {
       applyBrightness();
       settingsSave();
       return;
-    case 1: s.sound = !s.sound; break;
+    case 1: s.timeoutIndex = (s.timeoutIndex + 1) % TIMEOUT_COUNT; break;
     case 2:
+      s.showRemaining = !s.showRemaining;
+      usageFullPushNeeded = true;
+      break;
+    case 3: s.sound = !s.sound; break;
+    case 4:
       // BT toggle is a stored preference only — BLE stays live. Turning
       // BLE off cleanly would require tearing down the BLE stack which
       // the Arduino BLE library doesn't do reliably. If we need a
       // hard-off someday, stop advertising via BLEDevice::getAdvertising().
       s.bt = !s.bt;
       break;
-    case 3: s.wifi = !s.wifi; break;   // stored only — no WiFi stack linked
-    case 4: s.led = !s.led; break;
-    case 5: s.hud = !s.hud; break;
-    case 6: s.clockRot = (s.clockRot + 1) % 3; break;
-    case 7: nextPet(); return;
-    case 8: resetOpen = true; resetSel = 0; resetConfirmIdx = 0xFF; return;
-    case 9: settingsOpen = false; characterInvalidate(); return;
+    case 5: s.wifi = !s.wifi; break;   // stored only — no WiFi stack linked
+    case 6: s.led = !s.led; break;
+    case 7: s.hud = !s.hud; break;
+    case 8: s.clockRot = (s.clockRot + 1) % 3; break;
+    case 9: nextPet(); return;
+    case 10: resetOpen = true; resetSel = 0; resetConfirmIdx = 0xFF; return;
+    case 11: settingsOpen = false; characterInvalidate(); return;
   }
   settingsSave();
 }
@@ -294,13 +306,17 @@ static void drawSettings() {
     spr.setTextColor(p.textDim, PANEL);
     if (i == 0) {
       spr.printf("%u/4", brightLevel);
-    } else if (i >= 1 && i <= 5) {
-      spr.setTextColor(vals[i-1] ? GREEN : p.textDim, PANEL);
-      spr.print(vals[i-1] ? " on" : "off");
-    } else if (i == 6) {
+    } else if (i == 1) {
+      spr.print(screenTimeouts[s.timeoutIndex].label);
+    } else if (i == 2) {
+      spr.print(s.showRemaining ? "left" : "used");
+    } else if (i >= 3 && i <= 7) {
+      spr.setTextColor(vals[i-3] ? GREEN : p.textDim, PANEL);
+      spr.print(vals[i-3] ? " on" : "off");
+    } else if (i == 8) {
       static const char* const RN[] = { "auto", "port", "land" };
       spr.print(RN[s.clockRot]);
-    } else if (i == 7) {
+    } else if (i == 9) {
       uint8_t total = buddySpeciesCount() + (gifAvailable ? 1 : 0);
       uint8_t pos   = buddyMode ? buddySpeciesIdx() + 1 : total;
       spr.printf("%u/%u", pos, total);
@@ -434,7 +450,9 @@ static void appRtcSynced(time_t localEpoch) {
 static void clockRefreshRtc() {
   if (millis() - _clkLastRead < 1000) return;
   _clkLastRead = millis();
-  _onUsb = usbPresent();
+  const bool usb = usbPresent();
+  if (_onUsb && !usb) lastInteractMs = millis();
+  _onUsb = usb;
   m5::rtc_time_t hwTm;
   m5::rtc_date_t hwDt;
   if (M5.Rtc.getDateTime(&hwDt, &hwTm)) {
@@ -496,14 +514,8 @@ static void powerRefresh() {
 static void clockUpdateOrient() {
   float ax, ay, az;
   M5.Imu.getAccel(&ax, &ay, &az);
-  // StickS3's in-plane axes are rotated relative to StickC Plus. Using ax on
-  // S3 makes portrait look like landscape and vice versa, so pick the board's
-  // actual side-axis before applying the shared hysteresis logic.
-#if defined(CONFIG_IDF_TARGET_ESP32S3)
-  float sideAxis = ay;
-#else
-  float sideAxis = ax;
-#endif
+  // M5Unified maps the StickS3 IMU to board axes before getAccel returns.
+  const float sideAxis = ax;
   uint8_t lock = settings().clockRot;
   if (lock == 1) { clockOrient = 0; return; }
   if (lock == 2) {
@@ -700,6 +712,21 @@ void drawPasskey() {
   spr.print(b);
 }
 
+// Keep the bridge values in used percent. Convert only when drawing.
+static uint8_t quotaPercent(uint8_t used) {
+  if (used > 100) used = 100;
+  return settings().showRemaining ? 100 - used : used;
+}
+
+static const char* quotaTitle() {
+  return settings().showRemaining ? "QUOTA LEFT" : "QUOTA USED";
+}
+
+static bool quotaLive() {
+  // Status requests and clock sync can mark the link up before usage arrives.
+  return tama.connected && (tama.codexPrimaryResetsAt || tama.codexSecondaryResetsAt);
+}
+
 void drawInfo() {
   const Palette& p = characterPalette();
   const int TOP = 70;
@@ -744,11 +771,15 @@ void drawInfo() {
     ln("    hold 6s = off");
 
   } else if (infoPage == 2) {
-    _infoHeader(p, y, "CODEX", infoPage);
+    _infoHeader(p, y, quotaTitle(), infoPage);
     spr.setTextColor(p.textDim, p.bg);
     ln("  tokens    %lu", (unsigned long)tama.codexTokens);
-    ln("  primary   %u%%", tama.codexPrimary);
-    ln("  secondary %u%%", tama.codexSecondary);
+    if (quotaLive() && tama.codexPrimaryResetsAt)
+      ln("  5h        %u%%", quotaPercent(tama.codexPrimary));
+    else ln("  5h        --%%");
+    if (quotaLive() && tama.codexSecondaryResetsAt)
+      ln("  7d        %u%%", quotaPercent(tama.codexSecondary));
+    else ln("  7d        --%%");
     y += 8;
     spr.setTextColor(p.text, p.bg);
     ln("LINK");
@@ -1033,7 +1064,9 @@ static void drawPetHowTo(const Palette& p) {
   ln(p.textDim, " face-down to nap");
   ln(p.textDim, " refills to full"); gap();
 
-  ln(p.textDim, "idle 30s = off");
+  char timeoutHint[24];
+  snprintf(timeoutHint, sizeof(timeoutHint), "timeout %s", screenTimeouts[settings().timeoutIndex].label);
+  ln(p.textDim, timeoutHint);
   ln(p.textDim, "any button = wake"); gap();
 
   ln(p.textDim, "A: screens  B: page");
@@ -1061,7 +1094,12 @@ void drawPet() {
   spr.printf("%u/%u", petPage + 1, PET_PAGES);
 }
 
-static uint16_t usageColor(uint8_t pct, const Palette& p) {
+static uint16_t usageColor(uint8_t pct) {
+  if (settings().showRemaining) {
+    if (pct >= 50) return GREEN;
+    if (pct >= 20) return 0xFD20;  // orange
+    return RED;
+  }
   if (pct >= 70) return HOT;
   if (pct >= 35) return GREEN;
   return 0x04DF;
@@ -1136,18 +1174,20 @@ static void resetTimeText(uint32_t resetAt, char* out, size_t len) {
 }
 
 static void drawUsageMeterOn(lgfx::v1::LGFXBase* dst, int x, int y, int w,
-                             uint8_t pct, const char* windowLabel,
+                             uint8_t used, const char* windowLabel,
                              uint32_t resetAt, bool live, const Palette& p) {
-  if (pct > 100) pct = 100;
-  uint16_t fill = live ? usageColor(pct, p) : p.textDim;
-  char left[8];
-  snprintf(left, sizeof(left), "%u%%", pct);
+  live = live && resetAt != 0;
+  const uint8_t pct = live ? quotaPercent(used) : 0;
+  const uint16_t fill = live ? usageColor(pct) : p.textDim;
+  char value[8] = "--%";
+  if (live) snprintf(value, sizeof(value), "%u%%", pct);
 
   dst->setTextSize(2);
   dst->setTextDatum(TL_DATUM);
-  dst->setTextColor(live ? p.text : p.textDim, p.bg);
-  dst->drawString(left, x, y);
+  dst->setTextColor(settings().showRemaining ? fill : (live ? p.text : p.textDim), p.bg);
+  dst->drawString(value, x, y);
   dst->setTextDatum(TR_DATUM);
+  dst->setTextColor(live ? p.text : p.textDim, p.bg);
   dst->drawString(windowLabel, x + w, y);
 
   const int bx = x, by = y + 24, bw = w, bh = 13;
@@ -1158,7 +1198,7 @@ static void drawUsageMeterOn(lgfx::v1::LGFXBase* dst, int x, int y, int w,
 
   dst->setTextSize(1);
   dst->setTextDatum(TL_DATUM);
-  if (live && resetAt != 0) {
+  if (live) {
     uint32_t now = 0;
     char rt[12];
     resetTimeText(resetAt, rt, sizeof(rt));
@@ -1186,7 +1226,7 @@ static void drawUsageMeter(int y, uint8_t pct, const char* windowLabel,
 
 static void drawUsageDashboard() {
   const Palette& p = characterPalette();
-  bool live = tama.connected;
+  bool live = quotaLive();
   uint8_t primary = live ? tama.codexPrimary : 0;
   uint8_t secondary = live ? tama.codexSecondary : 0;
 
@@ -1215,7 +1255,7 @@ static void drawUsageDashboard() {
     spr.setTextSize(1);
     spr.setTextDatum(TL_DATUM);
     spr.setTextColor(p.textDim, p.bg);
-    spr.drawString("CODEX USAGE", 8, 8);
+    spr.drawString(quotaTitle(), 8, 8);
     spr.setTextDatum(TR_DATUM);
     spr.setTextColor(live ? GREEN : HOT, p.bg);
     spr.drawString(live ? "LIVE" : "WAIT", W - 8, 8);
@@ -1229,7 +1269,7 @@ static void drawUsageDashboard() {
 
 static void drawUsageDashboardLandscape() {
   const Palette& p = characterPalette();
-  bool live = tama.connected;
+  bool live = quotaLive();
   uint8_t primary = live ? tama.codexPrimary : 0;
   uint8_t secondary = live ? tama.codexSecondary : 0;
   uint32_t primaryReset = live ? tama.codexPrimaryResetsAt : 0;
@@ -1276,7 +1316,7 @@ static void drawUsageDashboardLandscape() {
     M5.Lcd.setTextSize(1);
     M5.Lcd.setTextDatum(TL_DATUM);
     M5.Lcd.setTextColor(p.textDim, p.bg);
-    M5.Lcd.drawString("CODEX USAGE", rightX, 7);
+    M5.Lcd.drawString(quotaTitle(), rightX, 7);
     M5.Lcd.setTextDatum(TR_DATUM);
     M5.Lcd.setTextColor(live ? GREEN : HOT, p.bg);
     M5.Lcd.drawString(live ? "LIVE" : "WAIT", lw - 8, 7);
@@ -1762,9 +1802,7 @@ void loop() {
 
   // millis() not the cached `now`: wake() runs after `now` is captured,
   // so now - lastInteractMs underflows when a button is held → flicker.
-  // No auto-off on USB power — clock face wants to stay visible while charging.
-  if (!screenOff && !inPrompt && !_onUsb
-      && millis() - lastInteractMs > SCREEN_OFF_MS) {
+  if (!screenOff && shouldAutoSleep(millis() - lastInteractMs, _onUsb, inPrompt)) {
     M5.Lcd.sleep();
     screenOff = true;
   }
